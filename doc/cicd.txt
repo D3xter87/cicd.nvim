@@ -13,9 +13,11 @@ CONTENTS                                                       *cicd-contents*
   5. Commands ............................................ |cicd-commands|
   6. Window key-map ...................................... |cicd-keys|
   7. Configuration ....................................... |cicd-config|
-  8. Provider detection .................................. |cicd-providers|
-  9. Lua API ............................................. |cicd-api|
- 10. Troubleshooting ..................................... |cicd-trouble|
+  8. Notifications ....................................... |cicd-notify|
+  9. Status line ......................................... |cicd-status|
+ 10. Provider detection .................................. |cicd-providers|
+ 11. Lua API ............................................. |cicd-api|
+ 12. Troubleshooting ..................................... |cicd-trouble|
 
 ==============================================================================
 1. Introduction                                                   *cicd-intro*
@@ -139,9 +141,24 @@ Defaults: >lua
     intervals = {
       single_monitor = 10000,  -- ms; per-job status poll
       batch_monitor  = 5000,   -- ms; act-all watcher
-      auto_refresh   = 5000,   -- ms; window auto-refresh
+      auto_refresh   = 5000,   -- ms; poll rate while the window is open
       log_refresh    = 3000,   -- ms; open job-log viewer auto-refresh
       min            = 3000,
+      background_watch = 15000,  -- ms; poll rate after the window closes
+      watch_timeout  = 1800000,  -- ms; give up on a pipeline after 30 min
+    },
+    notify = {                 -- see |cicd-notify|
+      enabled  = true,
+      job      = true,
+      stage    = true,
+      pipeline = true,
+      per_job  = false,
+      actions  = true,
+      errors   = true,
+    },
+    status = {                 -- see |cicd-status|
+      enabled     = true,
+      success_ttl = 15000,     -- ms; how long a success badge lingers
     },
     providers = {
       -- Per-provider explicit token override (testing / scripted use).
@@ -169,7 +186,117 @@ Defaults: >lua
   }
 <
 ==============================================================================
-8. Provider detection                                         *cicd-providers*
+8. Notifications                                                 *cicd-notify*
+
+Monitoring is not tied to the browser window. Triggering a job with <CR>,
+triggering a stage with `a`, or simply opening `:Cicd` on a pipeline that is
+still running all arm a poller that keeps going after you press `q` and after
+you switch tabs — the finish notification arrives on its own.
+
+Messages are grouped into categories, each with its own switch: >lua
+
+  require("cicd").setup({
+    notify = { job = false, stage = false, pipeline = false },
+  })
+<
+  `enabled`   Master switch. `false` silences every category.
+  `job`       A job you triggered with <CR> reached a terminal status.
+  `stage`     A stage you triggered with `a` finished, failed, or was
+              skipped.
+  `pipeline`  A watched pipeline finished (one summary message).
+  `per_job`   Every job transition in a watched pipeline. Off by default:
+              on a wide pipeline this is a wall of toasts.
+  `actions`   Confirmations such as "opened <url>".
+  `errors`    API, auth, and action failures.
+
+Turning off `job`/`stage`/`pipeline` is the natural pairing with a status line
+indicator (|cicd-status|), which shows the same information without a toast.
+Leaving `errors` on is recommended even then: a missing token or an
+unreachable host is not a CI outcome, and without it the indicator simply
+stops updating with no explanation.
+
+==============================================================================
+9. Status line                                                   *cicd-status*
+
+`cicd.nvim` keeps one aggregate status entry per repository and emits |User|
+autocmds when it changes, so a status line can display pipeline state without
+polling anything.
+
+Entry fields: >lua
+
+  {
+    state    = "running"|"success"|"failed"|"canceled",
+    root     = "/path/to/repo",   -- git root; the entry key
+    repo     = "group/project",
+    provider = "gitlab",
+    ref      = "branch: main",
+    running  = 2, succeeded = 5, failed = 0, total = 7,   -- see below
+
+    url      = "https://.../pipelines/123",
+    updated_at = 1735689600,
+  }
+<
+`total` counts only the jobs that take part in the run: everything that is
+running or queued (`running`, `pending`, `created` — the last will start by
+itself once its dependencies finish) plus everything that has already
+finished. `manual` jobs, which wait for a human indefinitely, and `skipped`
+jobs, which never execute, are excluded — so a stage holding one running job
+among 65 manual ones reports a total of 1, not 66.
+
+`succeeded` counts only the jobs that actually passed, which makes
+`succeeded/total` the honest progress figure. Failed and canceled jobs are
+finished but not done: a run of four that ends with one failure reads `3/4`
+and stays there, rather than claiming `4/4`.
+
+Events, both carrying `data = { root = <string>, entry = <entry|nil> }`, where
+a `nil` entry means the badge was cleared: >
+
+  User CicdStatusChanged      any change to an entry
+  User CicdPipelineFinished   additionally, when a pipeline completes
+<
+A `success` or `canceled` entry clears itself after `status.success_ttl`. A
+`failed` entry stays until acknowledged, and looking at the pipeline is the
+acknowledgement: `:Cicd` / `:Actions` clears the badge when the float opens,
+`:CicdWeb` / `:ActionsWeb` when the page opens in the browser. There is no
+separate dismiss command — `require("cicd.status").clear({root})` is available
+for scripted use.
+
+Prefer the autocmds over calling into the plugin from a status line component:
+registering an autocmd does not load `cicd.nvim`, so lazy-loading on `cmd`
+keeps working. >lua
+
+  local M = { entries = {} }
+  -- Nerd Font (FontAwesome) cogs / check / times / warning, as escapes so
+  -- the Private Use Area glyphs survive copy-paste.
+  local ICON = {
+    running  = "\u{f085}", success  = "\u{f00c}",
+    failed   = "\u{f00d}", canceled = "\u{f071}",
+  }
+
+  vim.api.nvim_create_autocmd("User", {
+    pattern = "CicdStatusChanged",
+    callback = function(ev)
+      M.entries[ev.data.root] = ev.data.entry
+      pcall(require("lualine").refresh)
+    end,
+  })
+
+  function M.component()
+    local out = {}
+    for _, e in pairs(M.entries) do
+      -- Counter in every state: passed jobs over jobs in the run, so a clean
+      -- run ends at `n/n` and a failing one stops short.
+      out[#out + 1] = string.format("%s %d/%d", ICON[e.state], e.succeeded, e.total)
+    end
+    return table.concat(out, " ")
+  end
+<
+The Lua API is available too, for consumers that don't mind loading the
+plugin: `get`, `list`, `is_running`, `summary`, `text`, and `clear`. See
+|cicd.status()|.
+
+==============================================================================
+10. Provider detection                                        *cicd-providers*
 
 `cicd.nvim` parses the `origin` remote URL into `{ host, path, scheme }` and
 picks a provider with the following rules (first match wins):
@@ -187,7 +314,7 @@ by `host_bases`. GitHub API uses `https://api.github.com` for `github.com`,
 and `<scheme>://<host>/api/v3` for GitHub Enterprise.
 
 ==============================================================================
-9. Lua API                                                          *cicd-api*
+11. Lua API                                                         *cicd-api*
 
                                                               *cicd.setup()*
 require("cicd").setup({opts})                   ~
@@ -200,8 +327,20 @@ require("cicd").open_pipeline_browser({opts})   ~
   Open the browser. Same effect as `:Cicd`. `opts.branch` overrides the
   current `HEAD` (the leading `origin/` is stripped if present).
 
+                                                             *cicd.status()*
+require("cicd").status()                        ~
+
+  The status module (|cicd-status|). Methods:
+
+    `get`({root})       one entry, or the whole table when {root} is nil
+    `list`()            entries as an array, ordered by repository root
+    `is_running`({root}) true while that repo (or any repo) has running jobs
+    `summary`()         worst state across all repos, or nil
+    `text`({root})      ready-made status line fragment
+    `clear`({root})     drop an entry; nil clears every repository
+
 ==============================================================================
-10. Troubleshooting                                             *cicd-trouble*
+12. Troubleshooting                                             *cicd-trouble*
 
 "No token for <provider> (host <host>)..."
     The plugin couldn't find a token in any of the lookup paths. Add a

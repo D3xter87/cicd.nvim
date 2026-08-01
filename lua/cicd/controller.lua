@@ -4,9 +4,15 @@
 --   * open(): detect git remote → choose provider → build remote ctx → open
 --             window, wire keymaps, fetch initial pipeline.
 --   * refresh_pipeline(): pull the current pipeline through the provider,
---             update state, re-render, toggle auto-refresh.
+--             update state, re-render, arm the background watch.
 --   * trigger_selected_job / trigger_all_stage_jobs: run_action via provider
 --             then hand off to monitor for status notifications.
+--
+-- Everything handed to `cicd.monitor` captures its provider/remote/ref by
+-- value rather than reading `ctx`. `ctx` describes the *open window*, and is
+-- cleared when the window closes; monitoring deliberately outlives the window,
+-- so a monitor reading `ctx` would silently stop working the moment the user
+-- pressed `q` — and only appear to recover on the next `:Cicd`.
 
 local M = {}
 
@@ -22,6 +28,8 @@ local git_util = require("cicd.util.git")
 local monitor = require("cicd.monitor")
 local browser = require("cicd.util.browser")
 local logview = require("cicd.ui.logview")
+local notify_mod = require("cicd.notify")
+local status_mod = require("cicd.status")
 
 ---@class CicdRef
 ---@field kind "branch"|"tag"|"sha"
@@ -33,28 +41,34 @@ local logview = require("cicd.ui.logview")
 ---@field provider table
 ---@field remote table
 ---@field ref CicdRef
+---@field repo_key string  provider + host + path; identifies the pipeline source
+---@field root string|nil  repository root; identifies the repo for status/tab mapping
 ---@type CicdCtx|nil
 local ctx = nil  -- current open-session context
 
-local function notify(msg, level)
-  vim.notify(msg, level or vim.log.levels.INFO, { title = "CI/CD" })
+---@param category string  see `config.notify`
+local function notify(category, msg, level)
+  notify_mod.send(category, msg, level)
 end
 
-monitor.set_notifier(notify)
+local RUNNING = { running = true, pending = true, created = true }
 
 local function has_running_jobs()
   for _, job in ipairs(state_mod.state.jobs) do
-    if job.status == "running" or job.status == "pending" then return true end
+    if RUNNING[job.status] then return true end
   end
   return false
 end
 
-local function build_fetch_fn()
+---Builds a fetcher bound to a *snapshot* of the session. The captured values
+---keep polling correct after `close_window` clears `ctx` — see the note at the
+---top of this file.
+---@param session CicdCtx
+---@return fun(cb: fun(pipeline: table|nil, err: string|nil))
+local function build_fetch_fn(session)
+  local provider, remote, ref = session.provider, session.remote, session.ref
   return function(cb)
-    if not ctx then return cb(nil, "no session") end
-    ctx.provider.fetch_current_pipeline(ctx.remote, ctx.ref, function(pipeline, err)
-      cb(pipeline, err)
-    end)
+    provider.fetch_current_pipeline(remote, ref, cb)
   end
 end
 
@@ -80,8 +94,69 @@ local function apply_branch_fallback()
   else
     state.branch = "branch: " .. branch
   end
-  notify("no pipeline for commit — showing branch '" .. branch .. "' latest", vim.log.levels.DEBUG)
+  notify("errors", "no pipeline for commit — showing branch '" .. branch .. "' latest", vim.log.levels.DEBUG)
   return true
+end
+
+---Pushes a freshly-fetched pipeline into the UI state and re-renders, keeping
+---the user's stage/cursor position where it still exists. Shared by the manual
+---refresh path and the background watch tick.
+---@param pipeline table
+local function apply_pipeline(pipeline)
+  local state = state_mod.state
+  if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then return end
+
+  local saved_stage_idx = state.current_stage_idx
+  local saved_cursor_line = state.cursor_line
+
+  state.jobs = pipeline.jobs or {}
+  state.pipeline_web_url = pipeline.web_url
+  state.jobs_by_stage = stages_mod.group_by_stage(state.jobs)
+  state.stages = stages_mod.order_by_dependencies(state.jobs)
+
+  if saved_stage_idx <= #state.stages then
+    state.current_stage_idx = saved_stage_idx
+  else
+    state.current_stage_idx = 1
+  end
+
+  local current_jobs = stages_mod.get_current_stage_jobs(state)
+  if saved_cursor_line <= #current_jobs then
+    state.cursor_line = saved_cursor_line
+  else
+    state.cursor_line = math.max(1, #current_jobs)
+  end
+
+  filter_mod.apply(false)
+end
+
+---Arms (or re-arms) the background watch for the current session. Idempotent:
+---calling it on every refresh re-attaches the freshly-opened window's render
+---callback to a watch that may have been running in the background since the
+---last time the user closed it.
+---@param pipeline table  the pipeline just fetched, used to seed the indicator
+local function ensure_watch(pipeline)
+  if not ctx then return end
+  local session = ctx
+  monitor.start_watch({
+    repo_key = session.repo_key,
+    root = session.root,
+    repo = session.remote.path,
+    provider = state_mod.state.provider_name,
+    ref_label = state_mod.state.branch,
+    pipeline = pipeline,
+    fetch_fn = build_fetch_fn(session),
+    on_update = apply_pipeline,
+    -- The watch belongs to a repository, not to a window. It runs at the fast
+    -- interval only while the browser is actually showing this repo.
+    is_foreground = function()
+      local st = state_mod.state
+      return ctx == session
+          and st.buf ~= nil
+          and vim.api.nvim_buf_is_valid(st.buf)
+    end,
+    should_skip = function() return state_mod.state.filter_mode end,
+  })
 end
 
 function M.refresh_pipeline()
@@ -90,8 +165,7 @@ function M.refresh_pipeline()
 
   ctx.provider.fetch_current_pipeline(ctx.remote, ctx.ref, function(pipeline, err)
     if err then
-      notify("" .. err, vim.log.levels.ERROR)
-      monitor.stop_auto_refresh()
+      notify("errors", "" .. err, vim.log.levels.ERROR)
       return
     end
     if not pipeline then return end
@@ -105,41 +179,10 @@ function M.refresh_pipeline()
       end
     end
 
-    local saved_stage_idx = state.current_stage_idx
-    local saved_cursor_line = state.cursor_line
-
-    state.jobs = pipeline.jobs or {}
-    state.pipeline_web_url = pipeline.web_url
-    state.jobs_by_stage = stages_mod.group_by_stage(state.jobs)
-    state.stages = stages_mod.order_by_dependencies(state.jobs)
-
-    if saved_stage_idx <= #state.stages then
-      state.current_stage_idx = saved_stage_idx
-    else
-      state.current_stage_idx = 1
-    end
-
-    local current_jobs = stages_mod.get_current_stage_jobs(state)
-    if saved_cursor_line <= #current_jobs then
-      state.cursor_line = saved_cursor_line
-    else
-      state.cursor_line = math.max(1, #current_jobs)
-    end
-
-    filter_mod.apply(false)
+    apply_pipeline(pipeline)
 
     if has_running_jobs() then
-      monitor.start_auto_refresh(function()
-        local st = state_mod.state
-        if not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
-          monitor.stop_auto_refresh()
-          return
-        end
-        if st.filter_mode then return end
-        M.refresh_pipeline()
-      end)
-    else
-      monitor.stop_auto_refresh()
+      ensure_watch(pipeline)
     end
   end)
 end
@@ -152,25 +195,31 @@ local function trigger_selected_job()
   local job = current_jobs[state.cursor_line]
   if not job or not job.id then return end
 
-  ctx.provider.run_action(ctx.remote, job, function(ok, err)
+  local session = ctx
+  session.provider.run_action(session.remote, job, function(ok, err)
     if not ok then
-      notify((err or "action failed"), vim.log.levels.ERROR)
+      notify("errors", (err or "action failed"), vim.log.levels.ERROR)
       return
     end
-    monitor.start_single(job.name, build_fetch_fn(), function()
-      if state_mod.state.buf and vim.api.nvim_buf_is_valid(state_mod.state.buf) then
-        M.refresh_pipeline()
-      end
-    end)
+    monitor.start_single({
+      repo_key = session.repo_key,
+      job_name = job.name,
+      fetch_fn = build_fetch_fn(session),
+      on_done = function()
+        if state_mod.state.buf and vim.api.nvim_buf_is_valid(state_mod.state.buf) then
+          M.refresh_pipeline()
+        end
+      end,
+    })
     vim.defer_fn(function() M.refresh_pipeline() end, 1000)
   end)
 end
 
 local function open_url(url)
   if browser.open(url) then
-    notify("opened " .. url)
+    notify("actions", "opened " .. url)
   else
-    notify("could not open browser — copy URL manually: " .. url, vim.log.levels.WARN)
+    notify("errors", "could not open browser — copy URL manually: " .. url, vim.log.levels.WARN)
   end
 end
 
@@ -184,7 +233,7 @@ local function open_selected_job_web()
   if job.web_url and job.web_url ~= "" then
     open_url(job.web_url)
   else
-    notify("no web URL for this job", vim.log.levels.WARN)
+    notify("errors", "no web URL for this job", vim.log.levels.WARN)
   end
 end
 
@@ -197,12 +246,12 @@ local function open_pipeline_web()
     return open_url(state.pipeline_web_url)
   end
   if not ctx or type(ctx.provider.resolve_web_url) ~= "function" then
-    notify("no pipeline URL available", vim.log.levels.WARN)
+    notify("errors", "no pipeline URL available", vim.log.levels.WARN)
     return
   end
   ctx.provider.resolve_web_url(ctx.remote, ctx.ref, function(url, err)
     if not url then
-      notify((err or "could not resolve pipeline URL"), vim.log.levels.ERROR)
+      notify("errors", (err or "could not resolve pipeline URL"), vim.log.levels.ERROR)
       return
     end
     open_url(url)
@@ -226,7 +275,7 @@ local function view_selected_job_log()
   local job = current_jobs[state.cursor_line]
   if not job or not job.id then return end
   if type(ctx.provider.fetch_job_log) ~= "function" then
-    notify("provider has no log support", vim.log.levels.ERROR)
+    notify("errors", "provider has no log support", vim.log.levels.ERROR)
     return
   end
 
@@ -240,7 +289,7 @@ local function view_selected_job_log()
   -- Initial load surfaces fetch errors to the user.
   fetcher(function(text, err)
     if err then
-      notify("could not fetch log: " .. err, vim.log.levels.ERROR)
+      notify("errors", "could not fetch log: " .. err, vim.log.levels.ERROR)
       logview.set_body(view, "")
       return
     end
@@ -293,11 +342,11 @@ local function trigger_all_stage_jobs()
   for _, job in ipairs(jobs_to_trigger) do
     session.provider.run_action(session.remote, job, function(ok, err)
       if not ok then
-        notify((err or ("action failed for '" .. job.name .. "'")), vim.log.levels.ERROR)
+        notify("errors", (err or ("action failed for '" .. job.name .. "'")), vim.log.levels.ERROR)
       end
       triggered_count = triggered_count + 1
       if triggered_count == total then
-        monitor.start_batch(current_stage, job_names, build_fetch_fn(), {
+        monitor.start_batch(current_stage, job_names, build_fetch_fn(session), {
           on_done = function()
             if state_mod.state.buf and vim.api.nvim_buf_is_valid(state_mod.state.buf) then
               M.refresh_pipeline()
@@ -310,10 +359,11 @@ local function trigger_all_stage_jobs()
   end
 end
 
+---Closing the browser tears down the window only. Every monitor keeps running:
+---the whole point of the background watch is that you can fire off a job, close
+---the float, and still be told when it finishes.
 local function close_window()
-  window_mod.close(function()
-    monitor.stop_window_scoped()
-  end)
+  window_mod.close()
   ctx = nil
 end
 
@@ -361,7 +411,7 @@ function M.open(opts)
 
   local remote_info, err = git_remote.detect()
   if not remote_info then
-    notify((err or "no git remote"), vim.log.levels.ERROR)
+    notify("errors", (err or "no git remote"), vim.log.levels.ERROR)
     return
   end
 
@@ -370,13 +420,13 @@ function M.open(opts)
 
   local remote, build_err = provider.build_remote(remote_info, cfg)
   if not remote then
-    notify((build_err or "failed to build remote"), vim.log.levels.ERROR)
+    notify("errors", (build_err or "failed to build remote"), vim.log.levels.ERROR)
     return
   end
 
   local ref, ref_err = resolve_ref(opts)
   if not ref then
-    notify((ref_err or "could not resolve ref"), vim.log.levels.ERROR)
+    notify("errors", (ref_err or "could not resolve ref"), vim.log.levels.ERROR)
     return
   end
 
@@ -393,7 +443,13 @@ function M.open(opts)
     provider = provider,
     remote = remote,
     ref = ref,
+    repo_key = provider_name .. ":" .. remote.host .. "/" .. remote.path,
+    root = git_util.repo_root(),
   }
+
+  -- Opening the browser is the acknowledgement: whatever outcome the indicator
+  -- was holding for this repo, the user is now looking at it.
+  status_mod.clear(ctx.root)
 
   window_mod.create()
   keymaps_mod.setup({

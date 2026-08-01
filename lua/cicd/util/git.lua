@@ -14,6 +14,20 @@ function M.current_branch()
   return trim(out[1])
 end
 
+---Absolute path of the repository root, or nil if not inside a work tree.
+---Used as the identity key for status entries: it is stable across the
+---branch/tag/SHA a session happens to target, and it is the same value a
+---statusline can match against `getcwd(-1, tabnr)` to place the indicator on
+---the right tab.
+---@return string|nil
+function M.repo_root()
+  local out = vim.fn.systemlist({ "git", "rev-parse", "--show-toplevel" })
+  if vim.v.shell_error ~= 0 or not out or #out == 0 then return nil end
+  local root = trim(out[1])
+  if root == "" then return nil end
+  return root
+end
+
 ---Full 40-char SHA of HEAD, or nil if no commit / not a repo.
 ---@return string|nil
 function M.head_sha()

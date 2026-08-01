@@ -13,9 +13,12 @@ local providers = require("cicd.providers")
 local config_mod = require("cicd.config")
 local git_util = require("cicd.util.git")
 local browser = require("cicd.util.browser")
+local notify_mod = require("cicd.notify")
+local status_mod = require("cicd.status")
 
-local function notify(msg, level)
-  vim.notify(msg, level or vim.log.levels.INFO, { title = "CI/CD" })
+---@param category string  see `config.notify`
+local function notify(category, msg, level)
+  notify_mod.send(category, msg, level)
 end
 
 ---@param opts table  { branch = "<name>" } | { tag = "<name>" } | { commit_sha = "<sha>" }
@@ -51,7 +54,7 @@ function M.run(opts)
 
   local remote_info, err = git_remote.detect()
   if not remote_info then
-    notify((err or "no git remote"), vim.log.levels.ERROR)
+    notify("errors", (err or "no git remote"), vim.log.levels.ERROR)
     return
   end
 
@@ -60,30 +63,33 @@ function M.run(opts)
 
   local remote, build_err = provider.build_remote(remote_info, cfg)
   if not remote then
-    notify((build_err or "failed to build remote"), vim.log.levels.ERROR)
+    notify("errors", (build_err or "failed to build remote"), vim.log.levels.ERROR)
     return
   end
 
   local ref, ref_err = resolve_ref(opts)
   if not ref then
-    notify((ref_err or "could not resolve ref"), vim.log.levels.ERROR)
+    notify("errors", (ref_err or "could not resolve ref"), vim.log.levels.ERROR)
     return
   end
 
   if type(provider.resolve_web_url) ~= "function" then
-    notify("provider '" .. provider_name .. "' has no web URL support", vim.log.levels.ERROR)
+    notify("errors", "provider '" .. provider_name .. "' has no web URL support", vim.log.levels.ERROR)
     return
   end
 
   provider.resolve_web_url(remote, ref, function(url, resolve_err)
     if not url then
-      notify((resolve_err or "could not resolve web URL"), vim.log.levels.ERROR)
+      notify("errors", (resolve_err or "could not resolve web URL"), vim.log.levels.ERROR)
       return
     end
     if browser.open(url) then
-      notify("opened " .. url)
+      -- Landing on the pipeline page counts as having seen its outcome, the
+      -- same way opening the float does — drop the status badge for this repo.
+      status_mod.clear(git_util.repo_root())
+      notify("actions", "opened " .. url)
     else
-      notify("could not open browser — copy URL manually: " .. url, vim.log.levels.WARN)
+      notify("errors", "could not open browser — copy URL manually: " .. url, vim.log.levels.WARN)
     end
   end)
 end

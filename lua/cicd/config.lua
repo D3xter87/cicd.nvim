@@ -7,6 +7,33 @@ local defaults = {
     auto_refresh = 5000,
     log_refresh = 3000,
     min = 3000,
+    -- Poll interval used by the background pipeline watcher once the browser
+    -- window is closed. Slower than auto_refresh because nobody is looking at
+    -- the result — it only needs to be fast enough for a timely notification.
+    background_watch = 15000,
+    -- Hard ceiling on how long any watcher/monitor keeps polling. Guards
+    -- against a pipeline that never reaches a terminal status (stuck runner,
+    -- deleted job) leaving a timer running for the rest of the session.
+    watch_timeout = 1800000,
+  },
+  -- Per-category notification switches. Everything defaults to on; set a
+  -- category to false to silence it — useful when a statusline indicator fed
+  -- by |cicd-status| already conveys the outcome. See |cicd-notify|.
+  notify = {
+    enabled = true,   -- master switch; false silences every category
+    job = true,       -- a job triggered with <CR> reached a terminal status
+    stage = true,     -- a stage triggered with 'a' finished / failed / skipped
+    pipeline = true,  -- watched pipeline finished (summary)
+    per_job = false,  -- every job transition in a watched pipeline (noisy)
+    actions = true,   -- action confirmations ("opened <url>")
+    errors = true,    -- API / auth / action failures
+  },
+  status = {
+    enabled = true,
+    -- How long a success/canceled badge stays before clearing itself. Failed
+    -- badges never expire — they clear on acknowledgement (opening `:Cicd`
+    -- for that repo, or `require("cicd.status").clear()`).
+    success_ttl = 15000,
   },
   providers = {
     -- gitlab = { token = "glpat-..." }, -- optional explicit override for testing

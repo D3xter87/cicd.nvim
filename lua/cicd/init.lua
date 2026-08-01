@@ -37,4 +37,15 @@ function M.setup(opts)
   require("cicd.config").setup(opts)
 end
 
+---Aggregate pipeline status, for statuslines and other consumers. See
+---|cicd-status| for the entry shape and the `User` autocmds it emits.
+---
+---Prefer the autocmds over calling this at statusline-redraw time: they let a
+---component keep its own copy and avoid loading the plugin at startup, which
+---is what makes lazy-loading on `cmd` still work.
+---@return table
+function M.status()
+  return (require("cicd.status"))
+end
+
 return M
