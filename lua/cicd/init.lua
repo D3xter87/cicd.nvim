@@ -22,10 +22,13 @@ local M = {}
 ---Open the pipeline browser for the current repository.
 ---@param opts? table  { branch = "<name>" }   - target a specific branch
 ---                    { commit_sha = "<sha>" } - target a specific commit
----                    nil / empty             - target the current HEAD (SHA,
----                                              falls back to branch if no
----                                              pipeline exists for HEAD).
+---                    { mr_iid = <n> }        - a merge request's pipeline
+---                    nil / empty             - `config.default_target`, else
+---                                              the current HEAD (SHA, falls
+---                                              back to branch if no pipeline
+---                                              exists for HEAD).
 ---                    `origin/` prefix in `branch` is stripped automatically.
+---                    Also `root` and `label`, see |cicd-target-opts|.
 function M.open_pipeline_browser(opts)
   require("cicd.controller").open(opts)
 end

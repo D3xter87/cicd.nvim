@@ -6,10 +6,28 @@ local M = {}
 
 local function trim(s) return (s or ""):gsub("%s+$", "") end
 
+---`git` argv, run in `root` when given (`git -C <root> ...`), in the cwd
+---otherwise. Lets a caller that knows which repository it means (e.g. a review
+---session whose tab may have `:tcd`-ed elsewhere) stay independent of the
+---current working directory.
+---@param root string|nil
+---@param ... string
+---@return string[]
+function M.cmd(root, ...)
+  local argv = { "git" }
+  if root and root ~= "" then
+    argv[#argv + 1] = "-C"
+    argv[#argv + 1] = root
+  end
+  for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
+  return argv
+end
+
 ---Current branch name (short ref), or "" if detached / not a git repo.
+---@param root string|nil  repository to ask (default: cwd)
 ---@return string
-function M.current_branch()
-  local out = vim.fn.systemlist({ "git", "rev-parse", "--abbrev-ref", "HEAD" })
+function M.current_branch(root)
+  local out = vim.fn.systemlist(M.cmd(root, "rev-parse", "--abbrev-ref", "HEAD"))
   if vim.v.shell_error ~= 0 or not out or #out == 0 then return "" end
   return trim(out[1])
 end
@@ -19,9 +37,10 @@ end
 ---branch/tag/SHA a session happens to target, and it is the same value a
 ---statusline can match against `getcwd(-1, tabnr)` to place the indicator on
 ---the right tab.
+---@param root string|nil  any path inside the repository (default: cwd)
 ---@return string|nil
-function M.repo_root()
-  local out = vim.fn.systemlist({ "git", "rev-parse", "--show-toplevel" })
+function M.repo_root(root)
+  local out = vim.fn.systemlist(M.cmd(root, "rev-parse", "--show-toplevel"))
   if vim.v.shell_error ~= 0 or not out or #out == 0 then return nil end
   local root = trim(out[1])
   if root == "" then return nil end
@@ -29,9 +48,10 @@ function M.repo_root()
 end
 
 ---Full 40-char SHA of HEAD, or nil if no commit / not a repo.
+---@param root string|nil  repository to ask (default: cwd)
 ---@return string|nil
-function M.head_sha()
-  local out = vim.fn.systemlist({ "git", "rev-parse", "HEAD" })
+function M.head_sha(root)
+  local out = vim.fn.systemlist(M.cmd(root, "rev-parse", "HEAD"))
   if vim.v.shell_error ~= 0 or not out or #out == 0 then return nil end
   return trim(out[1])
 end
@@ -72,10 +92,11 @@ end
 
 ---Resolve any rev-spec (short SHA, HEAD~3, tag, etc.) to a full SHA.
 ---@param arg string
+---@param root string|nil  repository to ask (default: cwd)
 ---@return string|nil
-function M.resolve_full_sha(arg)
+function M.resolve_full_sha(arg, root)
   if not arg or arg == "" then return nil end
-  local out = vim.fn.systemlist({ "git", "rev-parse", arg })
+  local out = vim.fn.systemlist(M.cmd(root, "rev-parse", arg))
   if vim.v.shell_error ~= 0 or not out or #out == 0 then return nil end
   return trim(out[1])
 end

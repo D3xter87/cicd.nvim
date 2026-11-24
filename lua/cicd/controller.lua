@@ -22,28 +22,17 @@ local stages_mod = require("cicd.ui.stages")
 local filter_mod = require("cicd.ui.filter")
 local window_mod = require("cicd.ui.window")
 local keymaps_mod = require("cicd.ui.keymaps")
-local providers = require("cicd.providers")
-local git_remote = require("cicd.http.git_remote")
+local target_mod = require("cicd.target")
 local git_util = require("cicd.util.git")
 local monitor = require("cicd.monitor")
 local browser = require("cicd.util.browser")
-local logview = require("cicd.ui.logview")
+local joblog = require("cicd.joblog")
 local notify_mod = require("cicd.notify")
 local status_mod = require("cicd.status")
 
----@class CicdRef
----@field kind "branch"|"tag"|"sha"
----@field value string  full SHA for kind="sha", ref name otherwise
----@field sha string|nil  full commit SHA for kind="sha", or the tag's target commit for kind="tag"
----@field short string|nil  7-char SHA for kind="sha" or kind="tag"
-
----@class CicdCtx
----@field provider table
----@field remote table
----@field ref CicdRef
----@field repo_key string  provider + host + path; identifies the pipeline source
----@field root string|nil  repository root; identifies the repo for status/tab mapping
----@type CicdCtx|nil
+-- The open session is a `CicdTarget` (see cicd.target): provider, remote,
+-- ref, repo_key, root (identifies the repo for status/tab mapping), label.
+---@type CicdTarget|nil
 local ctx = nil  -- current open-session context
 
 ---@param category string  see `config.notify`
@@ -63,7 +52,7 @@ end
 ---Builds a fetcher bound to a *snapshot* of the session. The captured values
 ---keep polling correct after `close_window` clears `ctx` — see the note at the
 ---top of this file.
----@param session CicdCtx
+---@param session CicdTarget
 ---@return fun(cb: fun(pipeline: table|nil, err: string|nil))
 local function build_fetch_fn(session)
   local provider, remote, ref = session.provider, session.remote, session.ref
@@ -81,7 +70,9 @@ local function apply_branch_fallback()
   if not ctx or state.fallback_attempted then return false end
   state.fallback_attempted = true
 
-  local branch = git_util.current_branch()
+  -- The caller's branch (e.g. the branch under review) wins over whatever
+  -- happens to be checked out locally.
+  local branch = ctx.ref.fallback_branch or git_util.current_branch(ctx.root)
   -- Detached HEAD reports "HEAD" from `rev-parse --abbrev-ref`; there is no
   -- branch to fall back to, so don't query `?ref=HEAD` (which matches nothing).
   if branch == "" or branch == "HEAD" then return false end
@@ -89,10 +80,11 @@ local function apply_branch_fallback()
   local original_short = state.ref and state.ref.short
   ctx.ref = { kind = "branch", value = branch }
   state.ref = ctx.ref
+  local text = target_mod.describe(ctx.ref, ctx.label)
   if original_short then
-    state.branch = string.format("branch: %s (no pipeline for %s)", branch, original_short)
+    state.branch = string.format("%s (no pipeline for %s)", text, original_short)
   else
-    state.branch = "branch: " .. branch
+    state.branch = text
   end
   notify("errors", "no pipeline for commit — showing branch '" .. branch .. "' latest", vim.log.levels.DEBUG)
   return true
@@ -169,6 +161,14 @@ function M.refresh_pipeline()
       return
     end
     if not pipeline then return end
+
+    -- An MR's latest pipeline may have run on an older commit than the one
+    -- asked for (a push with no pipeline yet): the header names what ran.
+    if ctx.ref.mr_iid and pipeline.sha and ctx.ref.kind == "sha" and pipeline.sha ~= ctx.ref.value then
+      state.branch = target_mod.describe(
+        { kind = "sha", value = pipeline.sha, short = pipeline.sha:sub(1, 7) }, ctx.label)
+        .. " (MR pipeline; head " .. (ctx.ref.short or ctx.ref.value:sub(1, 7)) .. ")"
+    end
 
     -- SHA targets with no matching pipeline: fall back to branch HEAD once.
     if ctx.ref.kind == "sha"
@@ -258,15 +258,9 @@ local function open_pipeline_web()
   end)
 end
 
--- Statuses for which a job's log is final and won't grow — no point polling.
-local LOG_TERMINAL = {
-  success = true, passed = true, failed = true,
-  canceled = true, cancelled = true, skipped = true,
-}
-
----'L' — fetch the selected job's log/trace and show it in a floating viewer.
----Auto-refreshes while the job may still be producing output; 'r' inside the
----viewer refreshes on demand.
+---'L' — fetch the selected job's log/trace and show it in a floating viewer
+---(see cicd.joblog). The viewer keeps the provider/remote it was opened with,
+---so it keeps refreshing after the browser closes.
 local function view_selected_job_log()
   local state = state_mod.state
   if not ctx then return end
@@ -274,35 +268,7 @@ local function view_selected_job_log()
   if #current_jobs == 0 then return end
   local job = current_jobs[state.cursor_line]
   if not job or not job.id then return end
-  if type(ctx.provider.fetch_job_log) ~= "function" then
-    notify("errors", "provider has no log support", vim.log.levels.ERROR)
-    return
-  end
-
-  local view = logview.open_loading(job.name or "job")
-
-  local function fetcher(cb)
-    if not ctx then return cb(nil, "no session") end
-    ctx.provider.fetch_job_log(ctx.remote, job, cb)
-  end
-
-  -- Initial load surfaces fetch errors to the user.
-  fetcher(function(text, err)
-    if err then
-      notify("errors", "could not fetch log: " .. err, vim.log.levels.ERROR)
-      logview.set_body(view, "")
-      return
-    end
-    logview.set_body(view, text or "")
-  end)
-
-  -- Poll while the job isn't in a terminal state. Manual 'r' works regardless.
-  local intervals = config_mod.get().intervals or {}
-  local interval = math.max(intervals.log_refresh or 3000, intervals.min or 3000)
-  logview.attach_refresh(view, fetcher, {
-    interval = interval,
-    auto = not LOG_TERMINAL[job.status],
-  })
+  joblog.show(ctx.provider, ctx.remote, job)
 end
 
 local ACTIONABLE = {
@@ -367,85 +333,26 @@ local function close_window()
   ctx = nil
 end
 
----Resolve the user's ref argument into a structured target.
----Precedence: explicit commit_sha → explicit tag → explicit branch → HEAD SHA
----→ branch HEAD.
----@param opts table
----@return CicdRef|nil ref, string|nil err
-local function resolve_ref(opts)
-  if opts.commit_sha and opts.commit_sha ~= "" then
-    local full = git_util.resolve_full_sha(opts.commit_sha) or opts.commit_sha
-    return { kind = "sha", value = full, short = full:sub(1, 7) }
-  end
-  if opts.tag and opts.tag ~= "" then
-    -- Peel the tag to its target commit. GitLab/GitHub index pipelines by the
-    -- commit SHA (the pipeline's own ref is whatever branch triggered it, not
-    -- the tag), so providers query by `sha`. `^{commit}` is required because an
-    -- annotated tag's own SHA is the tag object, not the commit.
-    local full = git_util.resolve_full_sha(opts.tag .. "^{commit}")
-    return { kind = "tag", value = opts.tag, sha = full, short = full and full:sub(1, 7) or nil }
-  end
-  if opts.branch and opts.branch ~= "" then
-    return { kind = "branch", value = opts.branch:gsub("^origin/", "") }
-  end
-  local sha = git_util.head_sha()
-  if sha and sha ~= "" then
-    return { kind = "sha", value = sha, short = sha:sub(1, 7) }
-  end
-  local branch = git_util.current_branch()
-  if branch ~= "" then
-    return { kind = "branch", value = branch }
-  end
-  return nil, "could not resolve HEAD (not a git repo?)"
-end
-
----@param opts? table  { branch = "<name>" } or { commit_sha = "<sha>" }; both
----                    optional — without either, targets current HEAD.
+---@param opts? CicdTargetOpts  { branch } | { tag } | { commit_sha } | { mr_iid },
+---                    plus optional `root` / `label`. Without a ref, the
+---                    `default_target` hook decides, then the current HEAD.
 function M.open(opts)
-  opts = opts or {}
   local state = state_mod.state
   state_mod.reset()
 
   local cfg = config_mod.get()
   monitor.configure(cfg)
 
-  local remote_info, err = git_remote.detect()
-  if not remote_info then
-    notify("errors", (err or "no git remote"), vim.log.levels.ERROR)
+  local session, err = target_mod.build(opts)
+  if not session then
+    notify("errors", (err or "could not resolve target"), vim.log.levels.ERROR)
     return
   end
 
-  local provider_name = providers.detect(remote_info.host, cfg)
-  local provider = providers.get(provider_name)
-
-  local remote, build_err = provider.build_remote(remote_info, cfg)
-  if not remote then
-    notify("errors", (build_err or "failed to build remote"), vim.log.levels.ERROR)
-    return
-  end
-
-  local ref, ref_err = resolve_ref(opts)
-  if not ref then
-    notify("errors", (ref_err or "could not resolve ref"), vim.log.levels.ERROR)
-    return
-  end
-
-  state.ref = ref
-  if ref.kind == "sha" then
-    state.branch = "commit: " .. ref.short
-  elseif ref.kind == "tag" then
-    state.branch = "tag: " .. ref.value
-  else
-    state.branch = "branch: " .. ref.value
-  end
-  state.provider_name = provider_name
-  ctx = {
-    provider = provider,
-    remote = remote,
-    ref = ref,
-    repo_key = provider_name .. ":" .. remote.host .. "/" .. remote.path,
-    root = git_util.repo_root(),
-  }
+  state.ref = session.ref
+  state.branch = target_mod.describe(session.ref, session.label)
+  state.provider_name = session.provider_name
+  ctx = session
 
   -- Opening the browser is the acknowledgement: whatever outcome the indicator
   -- was holding for this repo, the user is now looking at it.

@@ -89,9 +89,10 @@ fine-grained tokens). For `github.com` the auth host used for `~/.netrc` is
 :Cicd [{branch}]                                ~
 :Actions [{branch}]                             ~
 
-  Open the pipeline browser for {branch}, or for the current `HEAD` if no
-  branch is supplied. Branch completion is wired to the local refs and
-  `origin/`-tracked refs.
+  Open the pipeline browser for {branch}, or -- with no argument -- for
+  what `default_target` picks (|cicd-default-target|), and without that
+  hook for the current `HEAD`. Branch completion is wired to the local refs
+  and `origin/`-tracked refs.
 
   `:Cicd` and `:Actions` are aliases -- the actual provider is detected from
   `git remote get-url origin` (see |cicd-providers|), so naming is purely a
@@ -182,9 +183,52 @@ Defaults: >lua
       -- non-standard API roots, e.g. GitHub Enterprise:
       -- ["ghes.corp"] = "https://ghes.corp/api/v3",
     },
+    default_target = nil,      -- see |cicd-default-target|
     debug = false,
   }
 <
+                                                         *cicd-default-target*
+default_target ~
+
+  `function() -> opts|nil`. Called when `:Cicd`, `:CicdWeb` or |cicd-api|
+  get no ref (no `branch`, `tag`, `commit_sha` or `mr_iid`). Return the same
+  opts table those take (|cicd-target-opts|) to decide what "here" means, or
+  nil to keep the default (current `HEAD`). Keys the caller did pass win
+  over the hook's; an error in the hook is reported and ignored.
+
+  Example -- target the branch of a code review open in the current tab,
+  through a hypothetical `myreview` plugin: >lua
+
+    default_target = function()
+      local review = package.loaded["myreview"]  -- don't load it just to ask
+      local r = review and review.current()
+      if not r then return nil end
+      return {
+        mr_iid = r.number,       -- GitLab: the MR's own pipeline first
+        commit_sha = r.head_sha, -- then the head commit's pipeline
+        branch = r.branch,       -- then the branch's latest
+        root = r.repo_root,      -- that repository, whatever the cwd
+        label = "!" .. r.number, -- shown in the browser's header
+      }
+    end,
+<
+                                                            *cicd-target-opts*
+Target opts ~
+
+  Every entry point (`open_pipeline_browser`, `:CicdWeb`, |cicd-api|) takes:
+
+  `branch`      branch name; `origin/` is stripped
+  `tag`         tag name, resolved to its commit
+  `commit_sha`  commit, short or full. With `branch` next to it, a commit
+                that has no pipeline falls back to that branch's latest
+                (otherwise to the checked-out branch)
+  `mr_iid`      merge request number. GitLab shows the MR's latest pipeline
+                (detached / merged-results pipelines included) before the
+                ref lookup; GitHub ignores it (runs are found by head commit)
+  `root`        repository to use instead of the current working directory
+  `label`       text put in front of the browser's header line
+
+  Precedence of the refs: `commit_sha` -> `tag` -> `branch` -> `HEAD`.
 ==============================================================================
 8. Notifications                                                 *cicd-notify*
 
@@ -324,8 +368,33 @@ require("cicd").setup({opts})                   ~
                                               *cicd.open_pipeline_browser()*
 require("cicd").open_pipeline_browser({opts})   ~
 
-  Open the browser. Same effect as `:Cicd`. `opts.branch` overrides the
-  current `HEAD` (the leading `origin/` is stripped if present).
+  Open the browser. Same effect as `:Cicd`. {opts} as in |cicd-target-opts|;
+  empty opts go through |cicd-default-target|, then the current `HEAD`.
+
+                                                                *cicd.api*
+require("cicd.api") ~
+
+  Pipeline data and job actions without the floating browser, for other
+  plugins and your own config. Every function takes {opts} as in
+  |cicd-target-opts| (empty -> |cicd-default-target|). None of them touches
+  the browser, the background watch or the status badge.
+
+  `fetch`({opts}, {cb})   Current pipeline with its jobs.
+      `cb(pipeline, err)`. A commit with no pipeline falls back to
+      `opts.branch`. The pipeline: >
+        { id, status, web_url, label, provider,
+          summary = { state, running, succeeded, failed, total, failed_names },
+          jobs = { { id, name, stage, status, duration, web_url,
+                     action, action_label, raw }, ... } }
+<     `status`: success, failed, running, pending, manual, canceled,
+      skipped, created, or "none" when nothing ran. On GitHub it is
+      derived from the jobs. `action` is what `run` would do: "play",
+      "retry", "cancel" or nil; `action_label` names it for a UI (GitHub:
+      "cancel whole run", since a job can't be cancelled alone).
+  `run`({opts}, {job}, {cb})   Run `job.action`. `cb(ok, err)`.
+  `log`({opts}, {job})         Job log in the floating log viewer.
+  `open`({opts})               The browser (`:Cicd`).
+  `web`({opts})                The system browser (`:CicdWeb`).
 
                                                              *cicd.status()*
 require("cicd").status()                        ~

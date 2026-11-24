@@ -118,8 +118,24 @@ require("cicd").setup({
     -- full base URL override; useful for GitHub Enterprise
     -- ["ghes.example.com"] = "https://ghes.example.com/api/v3",
   },
+  -- What `:Cicd` with no argument targets; nil = current HEAD.
+  -- function() -> { branch?, tag?, commit_sha?, mr_iid?, root?, label? } | nil
+  default_target = nil,
 })
 ```
+
+`default_target` lets another plugin decide what "here" means — e.g. return
+the branch, head commit and MR number of a code review open in the current
+tab, and `:Cicd` / `:CicdWeb` show that review's pipeline. See
+`:help cicd-default-target`.
+
+## Lua API
+
+`require("cicd.api")` gives other plugins pipeline data and job actions
+without the floating window: `fetch(opts, cb)`, `run(opts, job, cb)`,
+`log(opts, job)`, `open(opts)`, `web(opts)`. `opts` is the same table
+`:Cicd` resolves (`branch` / `tag` / `commit_sha` / `mr_iid` / `root` /
+`label`). See `:help cicd-api`.
 
 ## Status line
 

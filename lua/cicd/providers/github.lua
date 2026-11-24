@@ -275,6 +275,7 @@ function M.fetch_current_pipeline(remote, ref, cb)
             status = "running",
             jobs = aggregate,
             web_url = first_html_url,
+            sha = nullable(runs[1] and runs[1].head_sha),
           })
         end
       end)
@@ -347,6 +348,18 @@ function M.fetch_job_log(remote, job, cb)
     if res.ok then return cb(res.body or "") end
     cb(nil, res.err or "failed to fetch job log")
   end)
+end
+
+---What `run_action` would do to this job, without doing it — lets a UI label
+---the key before it is pressed. Cancelling is per run on GitHub (there is no
+---job-level cancel), so the label says so. Manual approvals need the web UI.
+---@param job table  normalized job
+---@return "retry"|"cancel"|nil action, string|nil label
+function M.job_action(job)
+  local s = job and job.status
+  if s == "failed" then return "retry", "re-run" end
+  if s == "running" or s == "pending" then return "cancel", "cancel whole run" end
+  return nil
 end
 
 ---@param remote table

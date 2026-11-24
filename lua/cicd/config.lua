@@ -55,6 +55,13 @@ local defaults = {
     -- non-standard API roots, e.g. GitHub Enterprise:
     -- ["ghes.corp"] = "https://ghes.corp/api/v3",
   },
+  -- Target used when `:Cicd` / `:CicdWeb` / `cicd.api` get no ref at all.
+  -- nil = current HEAD of the cwd repository. A function returns the same
+  -- opts table `open_pipeline_browser` takes (`branch`, `tag`, `commit_sha`,
+  -- `mr_iid`, `root`, `label`), or nil to keep the HEAD default. Lets another
+  -- plugin decide what "here" means, e.g. the branch of a code review open in
+  -- the current tab. See |cicd-default-target|.
+  default_target = nil,
   debug = false,
 }
 

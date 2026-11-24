@@ -44,10 +44,16 @@ function M.parse(url)
   return nil, "unrecognized remote url: " .. url
 end
 
----Runs `git remote get-url origin` in cwd and parses the result.
+---Runs `git remote get-url origin` in `root` (default: cwd) and parses the
+---result.
+---@param root string|nil  repository to ask; nil = current working directory
 ---@return {host: string, path: string, scheme: string|nil}|nil, string|nil
-function M.detect()
-  local out = vim.fn.systemlist({ "git", "remote", "get-url", "origin" })
+function M.detect(root)
+  local argv = { "git", "remote", "get-url", "origin" }
+  if root and root ~= "" then
+    argv = { "git", "-C", root, "remote", "get-url", "origin" }
+  end
+  local out = vim.fn.systemlist(argv)
   if vim.v.shell_error ~= 0 or not out or #out == 0 then
     return nil, "git remote get-url origin failed"
   end

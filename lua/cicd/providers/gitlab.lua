@@ -114,14 +114,56 @@ function M.build_remote(remote_info, cfg)
   }
 end
 
----Fetches the latest pipeline for the given ref, then its jobs. GitLab's `ref`
----filter matches branch/tag *names* only, NOT commit SHAs — and a tag's
----pipeline is keyed by the commit it points to (its ref is the triggering
----branch), so SHA and tag targets must query the dedicated `sha` parameter.
+---Latest pipeline of a merge request — the one its MR page shows. Detached
+---merge-request and merged-results pipelines run on a ref like
+---`refs/merge-requests/:iid/head` and (merged results) on a temporary merge
+---commit, so neither a `ref=<branch>` nor a `sha=<head>` query is guaranteed
+---to find them. Calls back with nil when the MR has none or the lookup fails;
+---callers then fall back to the ref/sha query.
 ---@param remote table
----@param ref { kind: "branch"|"sha"|"tag", value: string, sha: string|nil }
+---@param iid integer|string
+---@param cb fun(raw: table|nil)
+local function latest_mr_pipeline(remote, iid, cb)
+  client.request({
+    url = string.format("%s/projects/%s/merge_requests/%s/pipelines",
+      remote.base_url, remote.project_id, tostring(iid)),
+    method = "get",
+    headers = remote.headers,
+    query = { per_page = 1 },
+  }, function(res)
+    if not res.ok then return cb(nil) end
+    local list = client.decode_json(res.body)
+    if type(list) == "table" and type(list[1]) == "table" and list[1].id then
+      return cb(list[1])
+    end
+    cb(nil)
+  end)
+end
+
+---Fetches the latest pipeline for the given ref, then its jobs. With
+---`ref.mr_iid` the merge request's own latest pipeline comes first (see
+---`latest_mr_pipeline`). GitLab's `ref` filter matches branch/tag *names*
+---only, NOT commit SHAs — and a tag's pipeline is keyed by the commit it points
+---to (its ref is the triggering branch), so SHA and tag targets must query the
+---dedicated `sha` parameter.
+---@param remote table
+---@param ref CicdRef
 ---@param cb fun(pipeline: table|nil, err: string|nil)
 function M.fetch_current_pipeline(remote, ref, cb)
+  if ref.mr_iid then
+    return latest_mr_pipeline(remote, ref.mr_iid, function(raw)
+      if raw then return M._fetch_jobs(remote, raw, ref, cb) end
+      M._fetch_ref_pipeline(remote, ref, cb)
+    end)
+  end
+  M._fetch_ref_pipeline(remote, ref, cb)
+end
+
+---Internal: latest pipeline matching the ref's branch / sha, then its jobs.
+---@param remote table
+---@param ref CicdRef
+---@param cb fun(pipeline: table|nil, err: string|nil)
+function M._fetch_ref_pipeline(remote, ref, cb)
   local pipelines_url = string.format("%s/projects/%s/pipelines", remote.base_url, remote.project_id)
 
   local query = { order_by = "updated_at", sort = "desc", per_page = 1 }
@@ -208,6 +250,9 @@ function M._fetch_jobs(remote, pipeline, ref, cb)
           status = normalize_status(pipeline.status),
           jobs = normalized,
           web_url = nullable(pipeline.web_url),
+          -- The commit the pipeline actually ran on -- not necessarily the
+          -- requested one (an MR's latest pipeline may predate its head).
+          sha = nullable(pipeline.sha),
         })
       end
     end)
@@ -217,13 +262,29 @@ function M._fetch_jobs(remote, pipeline, ref, cb)
 end
 
 ---Resolve a browser URL for a ref without fetching jobs.
+---  * With `ref.mr_iid` and an MR pipeline → that pipeline's web_url.
 ---  * If a pipeline exists for the ref → its API-provided web_url.
 ---  * Otherwise a sensible fallback page (commit page for sha/tag, pipelines
 ---    list filtered by name for a branch).
 ---@param remote table
----@param ref { kind: "branch"|"sha"|"tag", value: string, sha: string|nil }
+---@param ref CicdRef
 ---@param cb fun(url: string|nil, err: string|nil)
 function M.resolve_web_url(remote, ref, cb)
+  if ref.mr_iid then
+    return latest_mr_pipeline(remote, ref.mr_iid, function(raw)
+      local url = raw and nullable(raw.web_url)
+      if url and url ~= "" then return cb(url) end
+      M._resolve_ref_web_url(remote, ref, cb)
+    end)
+  end
+  M._resolve_ref_web_url(remote, ref, cb)
+end
+
+---Internal: `resolve_web_url` for the ref's branch / sha alone.
+---@param remote table
+---@param ref CicdRef
+---@param cb fun(url: string|nil, err: string|nil)
+function M._resolve_ref_web_url(remote, ref, cb)
   local pipelines_url = string.format("%s/projects/%s/pipelines", remote.base_url, remote.project_id)
   local scheme = pipelines_url:match("^(https?)://") or "https"
   local web_base = string.format("%s://%s/%s", scheme, remote.host, remote.path)
@@ -285,11 +346,24 @@ function M.fetch_job_log(remote, job, cb)
   end)
 end
 
----Per-status action routing. UI calls this without knowing which endpoint
----applies; the function picks play / retry / cancel based on job state.
+---What `run_action` would do to this job, without doing it — lets a UI label
+---the key before it is pressed.
 ---  manual                 → play   (POST .../play)
 ---  failed | canceled      → retry  (POST .../retry)
 ---  running | pending | created → cancel (POST .../cancel)
+---@param job table  normalized job
+---@return "play"|"retry"|"cancel"|nil action, string|nil label
+function M.job_action(job)
+  local s = job and job.status
+  if s == "manual" then return "play", "play" end
+  if s == "failed" or s == "canceled" or s == "cancelled" then return "retry", "retry" end
+  if s == "running" or s == "pending" or s == "created" then return "cancel", "cancel" end
+  return nil
+end
+
+---Per-status action routing. UI calls this without knowing which endpoint
+---applies; the function picks play / retry / cancel based on job state (see
+---`job_action`).
 ---@param remote table
 ---@param job table  normalized job (must have id + status)
 ---@param cb fun(ok: boolean, err: string|nil)
@@ -298,14 +372,8 @@ function M.run_action(remote, job, cb)
     return cb(false, "missing job id")
   end
 
-  local action
-  if job.status == "manual" then
-    action = "play"
-  elseif job.status == "failed" or job.status == "canceled" or job.status == "cancelled" then
-    action = "retry"
-  elseif job.status == "running" or job.status == "pending" or job.status == "created" then
-    action = "cancel"
-  else
+  local action = M.job_action(job)
+  if not action then
     return cb(false, "job status '" .. tostring(job.status) .. "' is not actionable")
   end
 
