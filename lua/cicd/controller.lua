@@ -7,6 +7,8 @@
 --             update state, re-render, arm the background watch.
 --   * trigger_selected_job / trigger_all_stage_jobs: run_action via provider
 --             then hand off to monitor for status notifications.
+--   * trigger_selected_job_with_variables: same as trigger_selected_job for a
+--             manual job, with variables collected in a small editor first.
 --
 -- Everything handed to `cicd.monitor` captures its provider/remote/ref by
 -- value rather than reading `ctx`. `ctx` describes the *open window*, and is
@@ -29,6 +31,7 @@ local browser = require("cicd.util.browser")
 local joblog = require("cicd.joblog")
 local notify_mod = require("cicd.notify")
 local status_mod = require("cicd.status")
+local varsedit = require("cicd.ui.varsedit")
 
 -- The open session is a `CicdTarget` (see cicd.target): provider, remote,
 -- ref, repo_key, root (identifies the repo for status/tab mapping), label.
@@ -187,13 +190,40 @@ function M.refresh_pipeline()
   end)
 end
 
-local function trigger_selected_job()
+---After a job action went through: watch that job until it settles (the
+---notification arrives even with the browser closed) and refresh the list
+---once the provider has had a moment to register the new status.
+---@param session CicdTarget  snapshot taken when the action was issued
+---@param job table
+local function watch_triggered_job(session, job)
+  monitor.start_single({
+    repo_key = session.repo_key,
+    job_name = job.name,
+    fetch_fn = build_fetch_fn(session),
+    on_done = function()
+      if state_mod.state.buf and vim.api.nvim_buf_is_valid(state_mod.state.buf) then
+        M.refresh_pipeline()
+      end
+    end,
+  })
+  vim.defer_fn(function() M.refresh_pipeline() end, 1000)
+end
+
+---The job under the cursor, when it can be acted on.
+---@return table|nil job
+local function selected_job()
   local state = state_mod.state
-  if not ctx then return end
   local current_jobs = stages_mod.get_current_stage_jobs(state)
-  if #current_jobs == 0 then return end
+  if #current_jobs == 0 then return nil end
   local job = current_jobs[state.cursor_line]
-  if not job or not job.id then return end
+  if not job or not job.id then return nil end
+  return job
+end
+
+local function trigger_selected_job()
+  if not ctx then return end
+  local job = selected_job()
+  if not job then return end
 
   local session = ctx
   session.provider.run_action(session.remote, job, function(ok, err)
@@ -201,18 +231,57 @@ local function trigger_selected_job()
       notify("errors", (err or "action failed"), vim.log.levels.ERROR)
       return
     end
-    monitor.start_single({
-      repo_key = session.repo_key,
-      job_name = job.name,
-      fetch_fn = build_fetch_fn(session),
-      on_done = function()
-        if state_mod.state.buf and vim.api.nvim_buf_is_valid(state_mod.state.buf) then
-          M.refresh_pipeline()
-        end
-      end,
-    })
-    vim.defer_fn(function() M.refresh_pipeline() end, 1000)
+    watch_triggered_job(session, job)
   end)
+end
+
+-- Variables text last entered per job (repo + job name), offered again the
+-- next time 'v' is pressed on it -- a cancelled draft included. Kept in memory
+-- for the Neovim session only: values may well be secrets, so nothing is
+-- written to disk.
+---@type table<string, string[]>
+local last_vars = {}
+
+---'v' — play the selected manual job with variables typed into a small editor
+---(see cicd.ui.varsedit). Submitting no variables is a plain play.
+local function trigger_selected_job_with_variables()
+  if not ctx then return end
+  -- Snapshot both before the editor opens: the background watch may re-render
+  -- the list (and move the cursor) while the user is typing.
+  local session = ctx
+  local job = selected_job()
+  if not job then return end
+
+  local provider = session.provider
+  if not provider.job_variables then
+    notify("errors", "job variables are not supported for " .. session.provider_name, vim.log.levels.WARN)
+    return
+  end
+  if provider.job_action(job) ~= "play" then
+    notify("errors", string.format(
+      "variables can only be set when playing a manual job ('%s' is %s)", job.name, tostring(job.status)),
+      vim.log.levels.WARN)
+    return
+  end
+
+  local memo_key = session.repo_key .. "\n" .. job.name
+  varsedit.open({
+    title = job.name,
+    lines = last_vars[memo_key],
+    on_cancel = function(raw_lines)
+      last_vars[memo_key] = raw_lines
+    end,
+    on_submit = function(list, raw_lines)
+      last_vars[memo_key] = raw_lines
+      provider.run_action(session.remote, job, function(ok, err)
+        if not ok then
+          notify("errors", (err or "action failed"), vim.log.levels.ERROR)
+          return
+        end
+        watch_triggered_job(session, job)
+      end, { variables = list })
+    end,
+  })
 end
 
 local function open_url(url)
@@ -362,6 +431,7 @@ function M.open(opts)
   keymaps_mod.setup({
     close = close_window,
     trigger_selected = trigger_selected_job,
+    trigger_with_vars = trigger_selected_job_with_variables,
     trigger_all = trigger_all_stage_jobs,
     refresh = M.refresh_pipeline,
     open_job = open_selected_job_web,

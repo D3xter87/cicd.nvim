@@ -12,6 +12,8 @@ no `gh`, no external Lua HTTP libraries, just system `curl`.
   - `manual` → play
   - `failed` / `canceled` → retry
   - `running` / `pending` → cancel
+- **Play a manual job with variables** (GitLab): `v` opens a small editor,
+  one `KEY=value` per line. See `:help cicd-job-variables`.
 - Live filter, auto-refresh while jobs are running, batch trigger ("act
   every actionable job in the visible stage").
 - **Background monitoring**: close the window and keep working — the finish
@@ -38,6 +40,7 @@ Inside the window:
 | `gg` / `G`| first / last job                      |
 | `/`       | live filter (start typing)            |
 | `<CR>`    | act on selected job                   |
+| `v`       | play manual job with variables        |
 | `a`       | act on every actionable visible job   |
 | `r`       | refresh                               |
 | `q`       | close                                 |
@@ -135,7 +138,9 @@ tab, and `:Cicd` / `:CicdWeb` show that review's pipeline. See
 without the floating window: `fetch(opts, cb)`, `run(opts, job, cb)`,
 `log(opts, job)`, `open(opts)`, `web(opts)`. `opts` is the same table
 `:Cicd` resolves (`branch` / `tag` / `commit_sha` / `mr_iid` / `root` /
-`label`). See `:help cicd-api`.
+`label`). `run` takes an optional fourth argument
+`{ variables = { KEY = "value" } }` to play a GitLab manual job with
+variables. See `:help cicd-api`.
 
 ## Status line
 

@@ -12,7 +12,12 @@
 --   provider.resolve_web_url(remote, ref, cb)     : cheap pipeline URL lookup,
 --                                                   no job fetch; falls back
 --                                                   to a sensible listing URL
---   provider.run_action(remote, job, cb)          : router for play/retry/rerun
+--   provider.run_action(remote, job, cb, opts)    : router for play/retry/rerun;
+--                                                   opts.variables = list of
+--                                                   { key, value } sent with a
+--                                                   play (see cicd.variables)
+--   provider.job_variables                        : true when run_action takes
+--                                                   opts.variables (GitLab only)
 --   provider.fetch_job_log(remote, job, cb)        : cb(text|nil, err) — plain-text
 --                                                   job log / trace
 --

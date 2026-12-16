@@ -1,6 +1,6 @@
 -- Buffer-local keymaps for the pipeline browser. Callers inject action
--- callbacks (close, trigger_selected, trigger_all, refresh) so this module
--- does not couple to the controller or monitor.
+-- callbacks (close, trigger_selected, trigger_with_vars, trigger_all, refresh,
+-- ...) so this module does not couple to the controller or monitor.
 --
 -- Every alphanumeric key is mapped: in filter mode it appends to the filter,
 -- in normal mode it executes its bound action (or is no-op). This prevents
@@ -14,7 +14,7 @@ local filter_mod = require("cicd.ui.filter")
 local render_mod = require("cicd.ui.render")
 local nav = require("cicd.ui.navigation")
 
----@param actions { close: fun(), trigger_selected: fun(), trigger_all: fun(), refresh: fun(), open_job: fun(), open_pipeline: fun(), view_log: fun() }
+---@param actions { close: fun(), trigger_selected: fun(), trigger_with_vars: fun(), trigger_all: fun(), refresh: fun(), open_job: fun(), open_pipeline: fun(), view_log: fun() }
 function M.setup(actions)
   local state = state_mod.state
   local opts = { buffer = state.buf, silent = true, noremap = true }
@@ -96,6 +96,7 @@ function M.setup(actions)
       actions.trigger_selected()
     end
   end, opts)
+  vim.keymap.set("n", "v", filter_or_action("v", actions.trigger_with_vars), opts)
   vim.keymap.set("n", "a", filter_or_action("a", actions.trigger_all), opts)
   vim.keymap.set("n", "r", filter_or_action("r", actions.refresh), opts)
 
@@ -105,8 +106,8 @@ function M.setup(actions)
   vim.keymap.set("n", "L", filter_or_action("L", actions.view_log), opts)
 
   -- Capture remaining keys so Vim doesn't interpret them as edit commands.
-  -- (o / O / L are bound above, so they're excluded here.)
-  local remaining_lower = { "b", "c", "d", "e", "f", "i", "m", "n", "p", "s", "t", "u", "v", "w", "x", "y", "z" }
+  -- (o / O / L / v are bound above, so they're excluded here.)
+  local remaining_lower = { "b", "c", "d", "e", "f", "i", "m", "n", "p", "s", "t", "u", "w", "x", "y", "z" }
   for _, char in ipairs(remaining_lower) do
     vim.keymap.set("n", char, filter_only(char), opts)
   end

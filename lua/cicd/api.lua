@@ -98,14 +98,22 @@ function M.fetch(opts, cb)
 end
 
 ---Run the job's action (play / retry / cancel — see `job.action`).
+---
+---`run_opts.variables` passes job variables to a play, as a map
+---`{ KEY = "value" }` or a list `{ { key = "KEY", value = "value" }, ... }`.
+---GitLab manual jobs only: with any other action or provider the call fails
+---(`cb(false, err)`) instead of running without them.
 ---@param opts CicdTargetOpts|nil
 ---@param job table  a job from `fetch`
 ---@param cb fun(ok: boolean, err: string|nil)|nil
-function M.run(opts, job, cb)
+---@param run_opts { variables: table|nil }|nil
+function M.run(opts, job, cb, run_opts)
   cb = cb or function() end
+  local list, verr = require("cicd.variables").normalize(run_opts and run_opts.variables)
+  if not list then return cb(false, verr) end
   local target, err = target_mod.build(opts)
   if not target then return cb(false, err) end
-  target.provider.run_action(target.remote, job, cb)
+  target.provider.run_action(target.remote, job, cb, { variables = list })
 end
 
 ---Show the job's log in the floating log viewer (auto-refreshing while the

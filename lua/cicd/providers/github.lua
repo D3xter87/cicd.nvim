@@ -365,9 +365,17 @@ end
 ---@param remote table
 ---@param job table  normalized job (must carry job.id and job.raw.run_id)
 ---@param cb fun(ok: boolean, err: string|nil)
-function M.run_action(remote, job, cb)
+---@param opts { variables: table[]|nil }|nil  variables are GitLab-only; refused here
+function M.run_action(remote, job, cb, opts)
   if not job or not job.id then
     return cb(false, "missing job id")
+  end
+
+  -- No job-level variables on GitHub (inputs belong to workflow_dispatch, a
+  -- different operation). Refuse rather than act with them silently dropped.
+  local variables = opts and opts.variables
+  if type(variables) == "table" and #variables > 0 then
+    return cb(false, "GitHub Actions does not support job variables")
   end
 
   if job.status == "manual" then

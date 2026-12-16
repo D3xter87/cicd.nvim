@@ -2,7 +2,8 @@
 --
 -- Maps the formerly-glab-driven operations to HTTPS calls:
 --   fetch_current_pipeline  = pipelines?ref=<branch>&per_page=1  +  pipelines/:id/jobs
---   run_action              = jobs/:id/play (manual) | jobs/:id/retry (failed/canceled)
+--   run_action              = jobs/:id/play (manual, optionally with variables)
+--                             | jobs/:id/retry (failed/canceled) | jobs/:id/cancel
 --
 -- Jobs are returned in the normalized shape that UI already consumes (the
 -- same fields that `glab ci get` used to produce, so render code doesn't care).
@@ -361,13 +362,42 @@ function M.job_action(job)
   return nil
 end
 
+---Capability flag: playing a manual job accepts variables (`run_action`'s
+---`opts.variables`). Lets a UI say "not supported" before prompting.
+M.job_variables = true
+
+---GitLab explains a rejected action in the response body (`message` or
+---`error`, a string or a per-field table). The status-derived text alone
+---misleads -- e.g. a 403 because the project restricts who may override
+---variables reads as "insufficient token scope".
+---@param res table  failed result from client.request
+---@param fallback string
+---@return string
+local function action_error(res, fallback)
+  local base = res.err or fallback
+  local decoded = client.decode_json(res.body)
+  if type(decoded) ~= "table" then return base end
+  local detail = nullable(decoded.message) or nullable(decoded.error)
+  if type(detail) == "table" then
+    detail = vim.inspect(detail, { newline = " ", indent = "" })
+  end
+  if type(detail) ~= "string" or detail == "" then return base end
+  return base .. ": " .. detail
+end
+
 ---Per-status action routing. UI calls this without knowing which endpoint
 ---applies; the function picks play / retry / cancel based on job state (see
 ---`job_action`).
+---
+---`opts.variables` (list of `{ key, value }`, see cicd.variables) is sent with
+---a play as `job_variables_attributes`. Only play takes variables -- the REST
+---retry endpoint has no such parameter -- so any other action is refused
+---rather than run with the variables silently dropped.
 ---@param remote table
 ---@param job table  normalized job (must have id + status)
 ---@param cb fun(ok: boolean, err: string|nil)
-function M.run_action(remote, job, cb)
+---@param opts { variables: { key: string, value: string }[]|nil }|nil
+function M.run_action(remote, job, cb, opts)
   if not job or not job.id then
     return cb(false, "missing job id")
   end
@@ -377,18 +407,38 @@ function M.run_action(remote, job, cb)
     return cb(false, "job status '" .. tostring(job.status) .. "' is not actionable")
   end
 
+  local variables = (opts and opts.variables) or {}
+  local has_variables = #variables > 0
+  if has_variables and action ~= "play" then
+    return cb(false, "variables can only be set when playing a manual job")
+  end
+
   local url = string.format(
     "%s/projects/%s/jobs/%s/%s",
     remote.base_url, remote.project_id, tostring(job.id), action
   )
 
+  local headers, body = remote.headers, nil
+  if has_variables then
+    local attributes = {}
+    for _, v in ipairs(variables) do
+      table.insert(attributes, { key = v.key, value = v.value })
+    end
+    body = vim.json.encode({ job_variables_attributes = attributes })
+    -- A copy: remote.headers is shared by every request of the session.
+    headers = vim.tbl_extend("force", {}, remote.headers or {}, {
+      ["Content-Type"] = "application/json",
+    })
+  end
+
   client.request({
     url = url,
     method = "post",
-    headers = remote.headers,
+    headers = headers,
+    body = body,
   }, function(res)
     if res.ok then return cb(true) end
-    cb(false, res.err or ("failed to " .. action))
+    cb(false, action_error(res, "failed to " .. action))
   end)
 end
 

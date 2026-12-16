@@ -81,9 +81,12 @@ local function build_args(opts)
       table.insert(args, k .. ": " .. v)
     end
   end
+  -- The body travels on stdin (see M.request), not in argv: quotes and
+  -- non-ASCII bytes in a JSON argument get mangled by Windows command-line
+  -- quoting / code-page conversion. --data-binary sends it byte-for-byte.
   if opts.body then
-    table.insert(args, "--data")
-    table.insert(args, opts.body)
+    table.insert(args, "--data-binary")
+    table.insert(args, "@-")
   end
   table.insert(args, opts.url .. build_query_string(opts.query))
   return args
@@ -150,7 +153,7 @@ end
 ---@param cb fun(result: { ok: boolean, status: number?, body: string?, headers: table?, err: string? })
 function M.request(opts, cb)
   local args = build_args(opts)
-  local ok, err = pcall(vim.system, args, { text = true }, function(out)
+  local ok, err = pcall(vim.system, args, { text = true, stdin = opts.body }, function(out)
     vim.schedule(function()
       if out.code ~= 0 then
         cb({ ok = false, err = M.describe_curl_exit(out.code) })

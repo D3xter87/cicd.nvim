@@ -109,6 +109,8 @@ Inside the browser window:
   /              filter -- start typing; results narrow live; <CR>/<Esc> exit
   <BS>           erase one filter character
   <CR>           act on the selected job (see status mapping below)
+  v              play the selected manual job with variables (GitLab only,
+                 see |cicd-job-variables|)
   a              act on every actionable job in the current stage
   o              open the selected job in the browser
   O              open the whole pipeline / latest run in the browser
@@ -126,6 +128,31 @@ Status -> action mapping for `<CR>` / `a`:
 
 While the browser is open the plugin auto-refreshes when there are running
 or pending jobs, and stops the timer once everything has settled.
+
+                                                        *cicd-job-variables*
+Playing a manual job with variables ~
+
+`v` on a job in `manual` status opens a small editor. Enter one variable per
+line: >
+    TARGET_ENV=staging
+    MESSAGE=value with spaces, "quotes" and = signs
+    # a comment
+<
+The line is split on the first `=`; the name is trimmed and the value is taken
+verbatim (no shell-style quoting). Blank lines and `#` comments are skipped.
+
+  <CR>           (normal mode) play the job with these variables
+  q / <Esc>      (normal mode) cancel -- nothing is run
+
+Submitting an empty editor plays the job without variables, like `<CR>` in
+the browser. The text last entered for a job -- a cancelled draft included --
+is offered again the next time, for the rest of the Neovim session; nothing
+is written to disk.
+
+GitLab only, and only for the play action: the REST API's retry endpoint takes
+no variables, and GitHub Actions has no job-level variables. Whether you may
+set them at all is up to the project's CI/CD settings; a refusal is reported
+with GitLab's own message.
 
 ==============================================================================
 7. Configuration                                                 *cicd-config*
@@ -391,7 +418,13 @@ require("cicd.api") ~
       derived from the jobs. `action` is what `run` would do: "play",
       "retry", "cancel" or nil; `action_label` names it for a UI (GitHub:
       "cancel whole run", since a job can't be cancelled alone).
-  `run`({opts}, {job}, {cb})   Run `job.action`. `cb(ok, err)`.
+  `run`({opts}, {job}, {cb}, {run_opts})
+      Run `job.action`. `cb(ok, err)`. Optional {run_opts}: >
+        { variables = { TARGET_ENV = "staging" } }
+        { variables = { { key = "TARGET_ENV", value = "staging" } } }
+<     plays a GitLab manual job with those variables (a map, or a list
+      to keep the order). With any other action or provider the call
+      fails rather than running without them. See |cicd-job-variables|.
   `log`({opts}, {job})         Job log in the floating log viewer.
   `open`({opts})               The browser (`:Cicd`).
   `web`({opts})                The system browser (`:CicdWeb`).
