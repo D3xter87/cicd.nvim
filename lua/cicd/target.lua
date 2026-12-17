@@ -28,6 +28,9 @@ local notify_mod = require("cicd.notify")
 ---@field value string  full SHA for kind="sha", ref name otherwise
 ---@field sha string|nil  full commit SHA for kind="sha", or the tag's target commit for kind="tag"
 ---@field short string|nil  7-char SHA for kind="sha" or kind="tag"
+---@field branch string|nil  kind="sha": branch the commit is looked at on. The
+---                          same commit can carry pipelines of several refs
+---                          (branches cut from it, tags); this one's is preferred
 ---@field fallback_branch string|nil  kind="sha": branch to show when the commit has no pipeline
 ---@field mr_iid integer|nil  MR/PR whose own pipeline the provider should prefer
 
@@ -64,9 +67,11 @@ end
 
 ---Resolve the opts into a structured ref.
 ---Precedence: commit_sha → tag → branch → HEAD SHA → current branch. A
----`branch` given next to a `commit_sha` is kept as `fallback_branch`: the
----branch to show when that commit has no pipeline of its own. `mr_iid` rides
----along on whichever ref comes out.
+---`branch` given next to a `commit_sha` is kept twice: as `branch`, the ref
+---whose pipeline of that commit is preferred, and as `fallback_branch`, the
+---branch to show when that commit has no pipeline of its own. The HEAD default
+---carries the checked-out branch as `branch` only. `mr_iid` rides along on
+---whichever ref comes out.
 ---@param opts CicdTargetOpts
 ---@return CicdRef|nil ref, string|nil err
 function M.resolve_ref(opts)
@@ -79,7 +84,7 @@ function M.resolve_ref(opts)
     -- panel, say -- shouldn't pay for a synchronous `git` on every tick).
     local full = opts.commit_sha:match("^%x+$") and #opts.commit_sha == 40 and opts.commit_sha
         or git_util.resolve_full_sha(opts.commit_sha, root) or opts.commit_sha
-    ref = { kind = "sha", value = full, short = full:sub(1, 7), fallback_branch = branch }
+    ref = { kind = "sha", value = full, short = full:sub(1, 7), branch = branch, fallback_branch = branch }
   elseif present(opts.tag) then
     -- Peel the tag to its target commit. GitLab/GitHub index pipelines by the
     -- commit SHA (the pipeline's own ref is whatever branch triggered it, not
@@ -91,10 +96,14 @@ function M.resolve_ref(opts)
     ref = { kind = "branch", value = branch }
   else
     local sha = git_util.head_sha(root)
+    local current = git_util.current_branch(root)
     if sha and sha ~= "" then
-      ref = { kind = "sha", value = sha, short = sha:sub(1, 7) }
+      -- The checked-out branch narrows the lookup to *its* pipeline of HEAD:
+      -- branches cut from this commit have pipelines on the very same SHA.
+      -- A detached HEAD ("HEAD") has no branch to prefer.
+      local on_branch = current ~= "" and current ~= "HEAD" and current or nil
+      ref = { kind = "sha", value = sha, short = sha:sub(1, 7), branch = on_branch }
     else
-      local current = git_util.current_branch(root)
       if current == "" or current == "HEAD" then
         return nil, "could not resolve HEAD (not a git repo?)"
       end

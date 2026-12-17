@@ -94,6 +94,16 @@ fine-grained tokens). For `github.com` the auth host used for `~/.netrc` is
   hook for the current `HEAD`. Branch completion is wired to the local refs
   and `origin/`-tracked refs.
 
+  On GitLab the pipeline shown is always the newest one (by pipeline id) --
+  the one the pipelines page badges "latest". For `HEAD` that is the pipeline
+  of the checked-out commit on the checked-out branch: branches cut from the
+  same commit have pipelines of their own on that SHA, and those are not
+  picked. Only when the branch has no pipeline for the commit does any
+  pipeline of the commit count (a merge request or tag pipeline), and after
+  that the branch's latest. A detached `HEAD` has no branch to prefer and
+  gets the newest pipeline of the commit, whatever ref ran it. GitHub finds
+  runs by head commit alone.
+
   `:Cicd` and `:Actions` are aliases -- the actual provider is detected from
   `git remote get-url origin` (see |cicd-providers|), so naming is purely a
   matter of taste (use whichever reads naturally for the repository).
@@ -246,9 +256,11 @@ Target opts ~
 
   `branch`      branch name; `origin/` is stripped
   `tag`         tag name, resolved to its commit
-  `commit_sha`  commit, short or full. With `branch` next to it, a commit
-                that has no pipeline falls back to that branch's latest
-                (otherwise to the checked-out branch)
+  `commit_sha`  commit, short or full. With `branch` next to it, GitLab
+                prefers that branch's pipeline of the commit over those other
+                refs ran on the same commit, and a commit that has no
+                pipeline falls back to that branch's latest (otherwise to
+                the checked-out branch)
   `mr_iid`      merge request number. GitLab shows the MR's latest pipeline
                 (detached / merged-results pipelines included) before the
                 ref lookup; GitHub ignores it (runs are found by head commit)

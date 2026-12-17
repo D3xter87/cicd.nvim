@@ -2,6 +2,8 @@
 --
 -- Maps the formerly-glab-driven operations to HTTPS calls:
 --   fetch_current_pipeline  = pipelines?ref=<branch>&per_page=1  +  pipelines/:id/jobs
+--                             (a commit: pipelines?sha=<sha>&ref=<its branch>,
+--                             newest by id -- GitLab's "latest")
 --   run_action              = jobs/:id/play (manual, optionally with variables)
 --                             | jobs/:id/retry (failed/canceled) | jobs/:id/cancel
 --
@@ -146,7 +148,8 @@ end
 ---`latest_mr_pipeline`). GitLab's `ref` filter matches branch/tag *names*
 ---only, NOT commit SHAs — and a tag's pipeline is keyed by the commit it points
 ---to (its ref is the triggering branch), so SHA and tag targets must query the
----dedicated `sha` parameter.
+---dedicated `sha` parameter. A SHA target that knows its branch narrows the
+---query to it (see `_find_ref_pipeline`).
 ---@param remote table
 ---@param ref CicdRef
 ---@param cb fun(pipeline: table|nil, err: string|nil)
@@ -160,38 +163,92 @@ function M.fetch_current_pipeline(remote, ref, cb)
   M._fetch_ref_pipeline(remote, ref, cb)
 end
 
----Internal: latest pipeline matching the ref's branch / sha, then its jobs.
+---The commit a ref's pipelines are keyed by: the SHA itself, or a tag's target
+---commit (see `fetch_current_pipeline`). nil for a branch.
+---@param ref CicdRef
+---@return string|nil
+local function commit_of(ref)
+  if ref.kind == "sha" then return ref.value end
+  if ref.kind == "tag" then return ref.sha end
+  return nil
+end
+
+---Internal: the newest pipeline (raw, from the list endpoint) for the ref --
+---the one GitLab's pipelines page badges "latest" -- or nil when there is none.
+---
+---"Newest" is by pipeline id (creation order), not `updated_at`: playing a
+---manual job or retrying one in an older pipeline bumps its `updated_at` past
+---the latest pipeline's.
+---
+---A commit alone does not name a pipeline either. Branches cut from it get
+---pipelines of their own on the very same SHA, all newer than the one of the
+---branch the commit was pushed to. So a SHA ref that knows its branch
+---(`ref.branch`) asks for that branch's pipeline of the commit first, and only
+---then for any pipeline of the commit -- which is what finds merge-request
+---pipelines (ref `refs/merge-requests/:iid/head`) and tag pipelines.
+---@param remote table
+---@param ref CicdRef
+---@param cb fun(raw: table|nil, err: string|nil)
+function M._find_ref_pipeline(remote, ref, cb)
+  local pipelines_url = string.format("%s/projects/%s/pipelines", remote.base_url, remote.project_id)
+  local commit_sha = commit_of(ref)
+
+  ---@param query table
+  ---@param accept fun(raw: table): boolean
+  ---@param done fun(raw: table|nil, err: string|nil)
+  local function first(query, accept, done)
+    query.order_by, query.sort, query.per_page = "id", "desc", 1
+    client.request({
+      url = pipelines_url,
+      method = "get",
+      headers = remote.headers,
+      query = query,
+    }, function(res)
+      if not res.ok then return done(nil, res.err or "failed to list pipelines") end
+      local list, decode_err = client.decode_json(res.body)
+      if not list then return done(nil, decode_err) end
+      local raw = type(list) == "table" and list[1] or nil
+      if type(raw) == "table" and raw.id and accept(raw) then return done(raw) end
+      done(nil)
+    end)
+  end
+
+  local function any() return true end
+
+  if not commit_sha then
+    return first({ ref = ref.value }, any, cb)
+  end
+
+  local branch = ref.kind == "sha" and ref.branch or nil
+  if not branch or branch == "" then
+    return first({ sha = commit_sha }, any, cb)
+  end
+
+  first({ sha = commit_sha, ref = branch }, function(raw)
+    -- Never trust the narrowing blindly: a pipeline of another ref (or of
+    -- another commit of this branch) here would be exactly the mix-up this
+    -- lookup exists to avoid.
+    local sha = nullable(raw.sha)
+    return nullable(raw.ref) == branch
+        and (type(sha) ~= "string" or sha:lower() == commit_sha:lower())
+  end, function(raw, err)
+    if raw or err then return cb(raw, err) end
+    first({ sha = commit_sha }, any, cb)
+  end)
+end
+
+---Internal: latest pipeline matching the ref's branch / sha (see
+---`_find_ref_pipeline`), then its jobs.
 ---@param remote table
 ---@param ref CicdRef
 ---@param cb fun(pipeline: table|nil, err: string|nil)
 function M._fetch_ref_pipeline(remote, ref, cb)
-  local pipelines_url = string.format("%s/projects/%s/pipelines", remote.base_url, remote.project_id)
-
-  local query = { order_by = "updated_at", sort = "desc", per_page = 1 }
-  if ref.kind == "sha" then
-    query.sha = ref.value
-  elseif ref.kind == "tag" and ref.sha then
-    query.sha = ref.sha
-  else
-    query.ref = ref.value
-  end
-
-  client.request({
-    url = pipelines_url,
-    method = "get",
-    headers = remote.headers,
-    query = query,
-  }, function(res)
-    if not res.ok then
-      return cb(nil, res.err or "failed to list pipelines")
-    end
-    local list, decode_err = client.decode_json(res.body)
-    if not list then return cb(nil, decode_err) end
-    if type(list) ~= "table" or #list == 0 then
+  M._find_ref_pipeline(remote, ref, function(raw, err)
+    if err then return cb(nil, err) end
+    if not raw then
       return cb({ id = nil, ref = ref, branch = ref.value, status = "created", jobs = {}, web_url = nil })
     end
-    local pipeline = list[1]
-    M._fetch_jobs(remote, pipeline, ref, cb)
+    M._fetch_jobs(remote, raw, ref, cb)
   end)
 end
 
@@ -286,34 +343,15 @@ end
 ---@param ref CicdRef
 ---@param cb fun(url: string|nil, err: string|nil)
 function M._resolve_ref_web_url(remote, ref, cb)
-  local pipelines_url = string.format("%s/projects/%s/pipelines", remote.base_url, remote.project_id)
-  local scheme = pipelines_url:match("^(https?)://") or "https"
+  local scheme = remote.base_url:match("^(https?)://") or "https"
   local web_base = string.format("%s://%s/%s", scheme, remote.host, remote.path)
+  local commit_sha = commit_of(ref)
 
-  -- GitLab's pipelines `ref` filter matches branch/tag names only, NOT commit
-  -- SHAs — and a tag's pipeline is keyed by its commit (its ref is the
-  -- triggering branch), so both SHA and tag targets query the `sha` parameter.
-  local query = { order_by = "updated_at", sort = "desc", per_page = 1 }
-  local commit_sha = ref.kind == "sha" and ref.value or (ref.kind == "tag" and ref.sha or nil)
-  if commit_sha then
-    query.sha = commit_sha
-  else
-    query.ref = ref.value
-  end
-
-  client.request({
-    url = pipelines_url,
-    method = "get",
-    headers = remote.headers,
-    query = query,
-  }, function(res)
-    if res.ok then
-      local list = client.decode_json(res.body)
-      if type(list) == "table" and list[1] then
-        local url = nullable(list[1].web_url)
-        if url and url ~= "" then return cb(url) end
-      end
-    end
+  -- The same lookup the browser uses, so `:CicdWeb` lands on the pipeline
+  -- `:Cicd` shows.
+  M._find_ref_pipeline(remote, ref, function(raw)
+    local url = raw and nullable(raw.web_url)
+    if url and url ~= "" then return cb(url) end
     -- Fallback when no pipeline is found (or the listing failed). For a sha or
     -- tag we link to the commit page (the pipelines list filtered by a tag name
     -- is empty — the pipeline's ref is the triggering branch, not the tag).

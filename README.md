@@ -6,7 +6,9 @@ no `gh`, no external Lua HTTP libraries, just system `curl`.
 
 ## What it does
 
-- Opens a floating browser for the **current pipeline of the active branch**.
+- Opens a floating browser for the **current pipeline of the active branch**
+  — on GitLab the newest one for your checked-out commit on that branch (the
+  one badged "latest"), not one another branch ran on the same commit.
 - Lists jobs grouped by stage (GitLab) or workflow (GitHub Actions).
 - One-key job actions:
   - `manual` → play
